@@ -1622,12 +1622,21 @@ static NTSTATUS TbDisplayStateCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLe
     return STATUS_SUCCESS;
 }
 
+/* Toggle 0.5 ms OS timer resolution only while UART BT RX/TX is actively busy so
+ * A2DP streaming stays glitch-free with display off without burning idle power. */
+static VOID TbSetHighResTimer(BOOLEAN *active, BOOLEAN enable) {
+    if (*active == enable) return;
+    (VOID)ExSetTimerResolution(5000u, enable);
+    *active = enable;
+}
+
 /* shortcut: polling thread instead of the GIC SPI 493 level interrupt. */
 static VOID TbRxThread(PVOID Context) {
     PTBDEVEXT dev = (PTBDEVEXT)Context;
     ULONG rxPacked = 0;
     ULONG statMs = 0;
     ULONG lastRx = 0, lastTx = 0, lastErr = 0;
+    BOOLEAN timerResActive = FALSE;
     PVOID waitObjs[2] = { &dev->StopEvent, &dev->RxEvent };
 
     LogFlushToFile(dev);
@@ -1635,6 +1644,7 @@ static VOID TbRxThread(PVOID Context) {
     while (__atomic_load_n(&dev->StopThread, __ATOMIC_ACQUIRE) == 0) {
         LONG susp = __atomic_load_n(&dev->Suspended, __ATOMIC_ACQUIRE);
         if (susp != 0) {
+            TbSetHighResTimer(&timerResActive, FALSE);
             rxPacked = 0;
             KeClearEvent(&dev->RxEvent);
             if (__atomic_load_n(&dev->StopThread, __ATOMIC_ACQUIRE) != 0) break;
@@ -1645,6 +1655,7 @@ static VOID TbRxThread(PVOID Context) {
             continue;
         }
         if (__atomic_load_n(&dev->SeReconfig, __ATOMIC_ACQUIRE) != 0) {
+            TbSetHighResTimer(&timerResActive, TRUE);
             LARGE_INTEGER iv;
             iv.QuadPart = -(LONGLONG)RX_REPOLL_MS * 10000LL;
             KeWaitForSingleObject(&dev->StopEvent, Executive, KernelMode, FALSE, &iv);
@@ -1693,12 +1704,16 @@ static VOID TbRxThread(PVOID Context) {
             __atomic_load_n(&dev->ControllerReady, __ATOMIC_ACQUIRE) == 0u ||
             dev->RxIdleMs < 200u) {
             pollMs = RX_REPOLL_MS;
+            TbSetHighResTimer(&timerResActive, TRUE);
         } else if (__atomic_load_n(&dev->DisplayOff, __ATOMIC_ACQUIRE) != 0) {
             pollMs = RX_DISPLAY_OFF_MS;
+            TbSetHighResTimer(&timerResActive, FALSE);
         } else if (dev->RxIdleMs < 2000u) {
             pollMs = RX_WARM_IDLE_MS;
+            TbSetHighResTimer(&timerResActive, FALSE);
         } else {
             pollMs = RX_DEEP_IDLE_MS;
+            TbSetHighResTimer(&timerResActive, FALSE);
         }
         if (!rxActive) {
             ULONG nextIdle = dev->RxIdleMs + pollMs;
@@ -1728,6 +1743,7 @@ static VOID TbRxThread(PVOID Context) {
         KeWaitForMultipleObjects(2u, waitObjs, WaitAny, Executive, KernelMode, FALSE, &iv, NULL);
     }
 
+    TbSetHighResTimer(&timerResActive, FALSE);
     TbSeRxCancel(dev);
     LogStr(dev, "[TBBT] RX thread stopping: rx="); LogDec(dev, dev->RxCount);
     LogStr(dev, " tx="); LogDec(dev, dev->TxCount);
@@ -2583,8 +2599,8 @@ static NTSTATUS TbbtDispatchDeviceControl(PDEVICE_OBJECT DevObj, PIRP Irp) {
         } else {
             BTHX_CAPABILITIES *caps = (BTHX_CAPABILITIES *)outBuf;
             caps->MaxAclTransferInSize = 1025u;  /* what BthMini expects (payload + 1) */
-            caps->ScoSupport = 2u;               /* HCI bypass */
-            caps->MaxScoChannels = 1u;
+            caps->ScoSupport = 0u;               /* ScoSupportNone: skip HFP eSCO setup to avoid 20s A2DP switch stall */
+            caps->MaxScoChannels = 0u;
             caps->IsDeviceIdleCapable = TRUE;    /* allow Modern Standby D2/D3 suspend */
             caps->IsDeviceWakeCapable = FALSE;   /* no GPIO/GIC wake source */
             info = sizeof(BTHX_CAPABILITIES);

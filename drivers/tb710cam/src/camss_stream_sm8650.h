@@ -80,6 +80,8 @@
 #define TB710_MACRO_RAW_STRIDE            2000U /* 1600 * 10 / 8 = 2000 (16-aligned) */
 #define TB710_MACRO_RAW_BYTES             (TB710_MACRO_RAW_STRIDE * TB710_MACRO_RAW_H) /* 2,400,000 */
 
+typedef VOID (*PFN_CAM_AF_DONE_CB)(uint32_t cam_idx, uint32_t focus_state);
+
 typedef struct _CAM_STREAM_HW {
     uint32_t           cam_idx;       /* 0 = Rear OV13B10, 1 = Front GC13A2, 2 = Macro GC02M1 */
     uint32_t           csiphy_id;     /* 4 = Rear, 1 = Front, 3 = Macro */
@@ -101,33 +103,69 @@ typedef struct _CAM_STREAM_HW {
     KSPIN_LOCK         lock;
     HANDLE             poll_thread;
 
-    uint8_t           *dma_va[2];
-    uint64_t           dma_pa[2];
+    uint8_t           *dma_va[4];
+    uint64_t           dma_pa[4];
     uint32_t           dma_alloc_sz;
+    uint32_t           buf_cnt;
+    volatile LONG      isp_busy_buf;
 
     CAM_ISP_STATE      isp;
     uint32_t           ae_exp;        /* current exposure lines */
     uint32_t           ae_gain;       /* current analog gain */
     uint32_t           ae_last_frame;
-    uint32_t           af_state;      /* 0=locked, 1=coarse sweep, 2=fine sweep */
+    uint32_t           af_state;      /* 0=locked, 1=coarse sweep, 2=fine sweep, 3=post-lock settle */
     uint32_t           af_dac;
     uint32_t           af_best_dac;
     uint32_t           af_best_score;
+    uint32_t           af_fine_start;
     uint32_t           af_fine_end;
     uint32_t           af_step_frame;
     uint32_t           af_locked_score;
+    uint32_t           af_locked_luma;
+    uint32_t           af_retrig_cnt;
+    uint32_t           af_settle_cnt;
+    uint32_t           af_lock_frame;
+    uint32_t           af_ema_score;
+    uint32_t           af_local_try;
+    uint32_t           af_manual;
+    uint32_t           af_lock_logged;
+    volatile LONG      af_event_pending;     /* 1 while async FOCUSMODE SET is awaiting completion */
+    uint32_t           af_event_start_frame; /* frame counter when async focus started */
+    uint32_t           af_tap_locked;        /* 1 when tap-to-focus LOCK/CONTINUOUSLOCK holds focus */
+    uint32_t           af_ext_state;         /* KSCAMERA_EXTENDEDPROP_FOCUSSTATE (0..4) */
+    uint64_t           af_ext_flags;         /* last KSPROPERTY_CAMERACONTROL_EXTENDED_FOCUSMODE flags */
+    PFN_CAM_AF_DONE_CB af_done_cb;           /* PASSIVE_LEVEL callback to fire KSEVENT on filter */
+    /* Cached active ROI (preserved across cam_isp_init / stream restarts until cleared) */
+    uint32_t           roi_custom;
+    uint32_t           roi_x0, roi_y0, roi_x1, roi_y1; /* permille 0..1000 */
+    LONG               roi_q31_l, roi_q31_t, roi_q31_r, roi_q31_b;
+    uint64_t           roi_flags;
+    LONG               roi_weight;
+    LONG               roi_type;
+    uint8_t            vcm_addr;
+    uint8_t            vcm_ic_id;
+    uint32_t           vcm_init_err;
+    uint32_t           vcm_wr_err;
 
     volatile LONG      streaming;
     volatile LONG      rst_done;
     volatile uint32_t  active_buf;
     volatile uint32_t  ready_buf;
+    volatile uint32_t  buf_seq;
     volatile uint32_t  hw_frames;
     volatile uint32_t  isr_count;
+    uint32_t           no_frame_polls;
+    uint32_t           rekick_count;
     volatile uint32_t  rx_irq_last;
     volatile uint32_t  rdi_irq_last;
     uint32_t           csid_ver;
     uint32_t           sensor_wr_ok;
     uint32_t           sensor_wr_err;
+    uint32_t           last_good_exp;
+    uint32_t           last_good_gain;
+    uint32_t           last_good_awb_r;
+    uint32_t           last_good_awb_b;
+    uint32_t           last_good_dac;
 } CAM_STREAM_HW;
 
 static KMUTEX g_CciMutex;
@@ -368,25 +406,50 @@ static void cam_smmu_ensure_bypass(void) {
 }
 
 static BOOLEAN cam_stream_alloc_dma(CAM_STREAM_HW *hw) {
-    if (hw->dma_va[0] && hw->dma_va[1]) return TRUE;
+    if (hw->dma_va[0] && hw->dma_va[1]) {
+        if (hw->buf_cnt < 2U) {
+            hw->buf_cnt = (hw->dma_va[3] && hw->dma_pa[3]) ? 4U
+                        : ((hw->dma_va[2] && hw->dma_pa[2]) ? 3U : 2U);
+        }
+        return TRUE;
+    }
     uint32_t sz = (hw->raw_bytes + 4095U) & ~4095U;
     PHYSICAL_ADDRESS lo, hi, bd;
     lo.QuadPart = 0;
     hi.QuadPart = 0x000000FFFFFFFFFFLL;
     bd.QuadPart = 0;
-    for (int i = 0; i < 2; i++) {
+    uint32_t allocated = 0U;
+    for (int i = 0; i < 4; i++) {
         if (!hw->dma_va[i]) {
             PVOID va = MmAllocateContiguousMemorySpecifyCache(sz, lo, hi, bd, MmCached);
-            if (!va) return FALSE;
+            if (!va) {
+                if (i >= 2 && allocated >= 2U) break;
+                return FALSE;
+            }
             uint64_t pa = (uint64_t)MmGetPhysicalAddress(va).QuadPart;
             if (!pa || (pa & 0xFFULL) || pa + sz > 0x0000010000000000ULL) {
                 MmFreeContiguousMemorySpecifyCache(va, sz, MmCached);
+                if (i >= 2 && allocated >= 2U) break;
                 return FALSE;
             }
             RtlZeroMemory(va, sz);
             cam_dcache_clean_inv(va, sz);
             hw->dma_va[i] = (uint8_t *)va;
             hw->dma_pa[i] = pa;
+        }
+        allocated++;
+    }
+    hw->buf_cnt = (allocated >= 2U) ? allocated : 2U;
+    InterlockedExchange(&hw->isp_busy_buf, -1);
+
+    if (hw->hw_frames >= 10U) {
+        hw->last_good_exp   = hw->ae_exp;
+        hw->last_good_gain  = hw->ae_gain;
+        hw->last_good_awb_r = hw->isp.awb_r;
+        hw->last_good_awb_b = hw->isp.awb_b;
+        if (hw->cam_idx == 0U && hw->af_state == 0U && hw->af_locked_score > 15U &&
+            hw->af_dac >= 64U && hw->af_dac <= 960U) {
+            hw->last_good_dac = hw->af_dac;
         }
     }
     hw->dma_alloc_sz = sz;
@@ -413,105 +476,306 @@ static void cam_gc02m1_set_exp_gain(volatile uint8_t *cci, uint32_t exp, uint32_
 static void cam_vcm_set_dac(CAM_STREAM_HW *hw, uint32_t dac) {
     if (!hw || !hw->cci_va || hw->cam_idx != 0U) return;
     if (dac > 1023U) dac = 1023U;
+    uint8_t addr = hw->vcm_addr ? hw->vcm_addr : TB710_REAR_VCM_ADDR7;
     uint8_t vcm_pos[3] = { 0x03U, (uint8_t)((dac >> 8) & 0x03U), (uint8_t)(dac & 0xFFU) };
     cam_cci_lock();
-    (void)cam_cci2_write(hw->cci_va, 1U, TB710_REAR_VCM_ADDR7, vcm_pos, 3U);
+    uint32_t err = cam_cci2_write(hw->cci_va, 1U, addr, vcm_pos, 3U);
     cam_cci_unlock();
+    hw->vcm_wr_err = err;
     hw->af_dac = dac;
 }
 
+static void cam_vcm_init_and_probe(CAM_STREAM_HW *hw) {
+    static const uint8_t kVcmAddrs[] = { 0x0CU, 0x0EU, 0x18U, 0x72U, 0x73U, 0x74U };
+    if (!hw || !hw->cci_va || hw->cam_idx != 0U) return;
+    uint8_t found_addr = 0U;
+    uint8_t ic_id = 0U;
+    uint32_t first_err = 0U;
+
+    for (uint32_t i = 0U; i < (uint32_t)(sizeof(kVcmAddrs) / sizeof(kVcmAddrs[0])); i++) {
+        uint8_t a = kVcmAddrs[i];
+        uint8_t id = 0U;
+        uint32_t err = cam_cci2_read_reg8(hw->cci_va, 1U, a, 0x00U, &id, 1U);
+        if (err == 0U) {
+            found_addr = a;
+            ic_id = id;
+            break;
+        }
+        if (i == 0U) first_err = err;
+        uint8_t wake[2] = { 0x02U, 0x00U };
+        err = cam_cci2_write(hw->cci_va, 1U, a, wake, 2U);
+        if (err == 0U) {
+            found_addr = a;
+            (void)cam_cci2_read_reg8(hw->cci_va, 1U, a, 0x00U, &ic_id, 1U);
+            break;
+        }
+    }
+
+    if (found_addr == 0U) {
+        hw->vcm_addr     = TB710_REAR_VCM_ADDR7;
+        hw->vcm_ic_id    = 0U;
+        hw->vcm_init_err = first_err ? first_err : 0xDEAD0005U;
+        return;
+    }
+
+    hw->vcm_addr  = found_addr;
+    hw->vcm_ic_id = ic_id;
+    /* GT9772B: exit power-down (0x02=0x00), enable AAC ringing control (0x02=0x02), move to start DAC */
+    uint8_t vcm_on[2]  = { 0x02U, 0x00U };
+    uint8_t vcm_aac[2] = { 0x02U, 0x02U };
+    uint32_t dac = hw->af_manual ? hw->af_dac : ((hw->af_dac >= 64U && hw->af_dac <= 960U) ? hw->af_dac : 384U);
+    if (dac > 1023U) dac = 1023U;
+    uint8_t vcm_pos[3] = { 0x03U, (uint8_t)((dac >> 8) & 0x03U), (uint8_t)(dac & 0xFFU) };
+    uint32_t err = cam_cci2_write(hw->cci_va, 1U, found_addr, vcm_on, 2U);
+    cam_sleep_ms(2U);
+    if (err == 0U) err = cam_cci2_write(hw->cci_va, 1U, found_addr, vcm_aac, 2U);
+    cam_sleep_ms(1U);
+    if (err == 0U) err = cam_cci2_write(hw->cci_va, 1U, found_addr, vcm_pos, 3U);
+    hw->vcm_init_err = err;
+    hw->vcm_wr_err   = err;
+    hw->af_dac       = dac;
+}
+
 static void cam_af_step(CAM_STREAM_HW *hw) {
-    if (!hw || hw->cam_idx != 0U || !hw->streaming) return;
+    if (!hw || hw->cam_idx != 0U || !hw->streaming || hw->af_manual != 0U) return;
     uint32_t score = hw->isp.last_focus_score;
+    uint32_t luma  = hw->isp.last_roi_luma;
+
     if (hw->af_state == 1U) {
-        /* Coarse contrast sweep: 128..896 step 96 */
+        /* Coarse contrast sweep: 64..960 step 64 */
         if (score >= hw->af_best_score) {
             hw->af_best_score = score;
             hw->af_best_dac   = hw->af_dac;
         }
-        if (hw->af_dac + 96U <= 896U) {
-            cam_vcm_set_dac(hw, hw->af_dac + 96U);
+        if (hw->af_dac + 64U <= 960U) {
+            cam_vcm_set_dac(hw, hw->af_dac + 64U);
         } else {
-            uint32_t lo = (hw->af_best_dac > 80U) ? (hw->af_best_dac - 80U) : 0U;
-            uint32_t hi = (hw->af_best_dac + 80U < 1023U) ? (hw->af_best_dac + 80U) : 1023U;
-            hw->af_state    = 2U;
-            hw->af_fine_end = hi;
+            uint32_t lo = (hw->af_best_dac > 64U) ? (hw->af_best_dac - 64U) : 0U;
+            uint32_t hi = (hw->af_best_dac + 64U < 1023U) ? (hw->af_best_dac + 64U) : 1023U;
+            hw->af_state      = 2U;
+            hw->af_local_try  = 0U;
+            hw->af_best_score = 0U;
+            hw->af_fine_start = lo;
+            hw->af_fine_end   = hi;
             cam_vcm_set_dac(hw, lo);
         }
     } else if (hw->af_state == 2U) {
-        /* Fine sweep around coarse peak, step 24 */
+        /* Fine sweep around peak, step 16 */
         if (score >= hw->af_best_score) {
             hw->af_best_score = score;
             hw->af_best_dac   = hw->af_dac;
         }
-        if (hw->af_dac + 24U <= hw->af_fine_end) {
-            cam_vcm_set_dac(hw, hw->af_dac + 24U);
-        } else {
-            cam_vcm_set_dac(hw, hw->af_best_dac);
-            hw->af_locked_score = hw->af_best_score;
-            hw->af_state        = 0U;
-        }
-    } else if (hw->af_locked_score > 16U) {
-        /* Scene-change re-trigger when locked */
-        if (score * 4U < hw->af_locked_score * 3U || score * 2U > hw->af_locked_score * 3U) {
+        if (hw->af_dac + 16U <= hw->af_fine_end) {
+            cam_vcm_set_dac(hw, hw->af_dac + 16U);
+        } else if (hw->af_local_try != 0U &&
+                   (hw->af_best_dac == hw->af_fine_start || hw->af_best_dac == hw->af_fine_end)) {
+            /* Peak lies outside local window: escalate cleanly to full coarse sweep */
             hw->af_state      = 1U;
+            hw->af_local_try  = 0U;
             hw->af_best_score = 0U;
             hw->af_best_dac   = hw->af_dac;
-            cam_vcm_set_dac(hw, 128U);
+            cam_vcm_set_dac(hw, 64U);
+        } else {
+            cam_vcm_set_dac(hw, hw->af_best_dac);
+            hw->af_state      = 3U;
+            hw->af_settle_cnt = 0U;
+            hw->af_local_try  = 0U;
+        }
+    } else if (hw->af_state == 3U) {
+        /* Post-lock settle (2 ticks = 6 frames) before latching baseline */
+        hw->af_settle_cnt++;
+        if (hw->af_settle_cnt >= 2U) {
+            hw->af_locked_score = (score > 0U) ? score : hw->af_best_score;
+            hw->af_ema_score    = hw->af_locked_score;
+            hw->af_locked_luma  = luma;
+            hw->af_lock_frame   = hw->hw_frames;
+            hw->af_retrig_cnt   = 0U;
+            hw->af_state        = 0U;
+            hw->af_ext_state    = (hw->af_locked_score > 8U) ? 3U /* FOCUSED */ : 4U /* FAILED */;
+            if (hw->af_locked_score > 15U && hw->af_dac >= 64U && hw->af_dac <= 960U) {
+                hw->last_good_dac = hw->af_dac;
+            }
+            if (InterlockedExchange(&hw->af_event_pending, 0) != 0 && hw->af_done_cb) {
+                hw->af_done_cb(hw->cam_idx, hw->af_ext_state);
+            }
+        }
+    } else if (hw->af_tap_locked != 0U) {
+        /* Hold tapped focus lock until user taps a new region or unlocks focus */
+        hw->af_retrig_cnt = 0U;
+    } else if (hw->af_locked_score <= 12U) {
+        if (hw->hw_frames >= hw->af_lock_frame + 30U &&
+            hw->isp.last_luma >= 20U && hw->isp.last_luma <= 130U && score > 15U) {
+            hw->af_retrig_cnt++;
+            if (hw->af_retrig_cnt >= 4U) {
+                hw->af_state       = 1U;
+                hw->af_local_try   = 0U;
+                hw->af_best_score  = 0U;
+                hw->af_best_dac    = hw->af_dac;
+                hw->af_retrig_cnt  = 0U;
+                hw->af_lock_logged = 0U;
+                cam_vcm_set_dac(hw, 64U);
+            }
+        } else {
+            hw->af_retrig_cnt = 0U;
+        }
+    } else {
+        hw->af_ema_score = (hw->af_ema_score * 3U + score) >> 2;
+        if (hw->hw_frames < hw->af_lock_frame + 60U) {
+            /* 2s post-lock cooldown: absorb AE exposure adjustments without hunting */
+            if (luma > 0U) {
+                hw->af_locked_luma = (hw->af_locked_luma * 3U + luma) >> 2;
+            }
+            if (hw->hw_frames >= hw->af_lock_frame + 40U && hw->af_ema_score > 0U) {
+                hw->af_locked_score = hw->af_ema_score;
+            }
+            hw->af_retrig_cnt = 0U;
+            return;
+        }
+        if (hw->isp.last_luma < 25U || hw->isp.last_luma > 130U) {
+            /* Wait for AE to settle before re-focusing on large lighting jumps */
+            hw->af_retrig_cnt = 0U;
+            return;
+        }
+        /* Scene-change re-trigger (~0.8s sustained change): local fine search first */
+        BOOLEAN score_chg = (hw->af_ema_score * 100U < hw->af_locked_score * 58U ||
+                             hw->af_ema_score * 100U > hw->af_locked_score * 170U);
+        BOOLEAN luma_chg  = (hw->af_locked_luma > 8U) &&
+                            (luma * 100U < hw->af_locked_luma * 45U ||
+                             luma * 100U > hw->af_locked_luma * 210U);
+        if (score_chg || luma_chg) {
+            hw->af_retrig_cnt++;
+            if (hw->af_retrig_cnt >= 8U) {
+                uint32_t lo = (hw->af_dac > 96U) ? (hw->af_dac - 96U) : 0U;
+                uint32_t hi = (hw->af_dac + 96U < 1023U) ? (hw->af_dac + 96U) : 1023U;
+                hw->af_state       = 2U;
+                hw->af_local_try   = 1U;
+                hw->af_fine_start  = lo;
+                hw->af_fine_end    = hi;
+                hw->af_best_score  = 0U;
+                hw->af_best_dac    = hw->af_dac;
+                hw->af_retrig_cnt  = 0U;
+                hw->af_lock_logged = 0U;
+                cam_vcm_set_dac(hw, lo);
+            }
+        } else {
+            hw->af_retrig_cnt = 0U;
         }
     }
 }
 
 static void cam_ae_apply(CAM_STREAM_HW *hw) {
     if (!hw || !hw->cci_va || !hw->streaming) return;
-    uint32_t luma = hw->isp.last_luma;
-    if (luma == 0U) return;
-    if (luma >= 38U && luma <= 58U) return;
+    if (hw->hw_frames == 0U) return;
+    uint32_t raw_luma = hw->isp.last_luma;
+    uint32_t dg       = (hw->isp.dig_gain >= 256U) ? hw->isp.dig_gain : 256U;
+    uint32_t eff_luma = (raw_luma * dg) >> 8;
+    if (eff_luma > 255U) eff_luma = 255U;
+    uint32_t p90_eff  = (hw->isp.last_p90_luma * dg) >> 8;
+    if (p90_eff > 255U) p90_eff = 255U;
 
-    uint32_t exp  = hw->ae_exp;
-    uint32_t gain = hw->ae_gain;
+    uint32_t old_exp  = hw->ae_exp;
+    uint32_t old_gain = hw->ae_gain;
+    uint32_t exp  = old_exp;
+    uint32_t gain = old_gain;
     if (hw->cam_idx == 0U) {
-        /* OV13B10: exp 4..1580 lines (VTS=0x063E=1598), gain 16..248 (1x..15.5x) */
-        if (luma < 38U) {
-            if (exp < 1560U) { exp = (exp * 5U) / 4U + 16U; if (exp > 1560U) exp = 1560U; }
-            else if (gain < 240U) { gain = (gain * 5U) / 4U + 4U; if (gain > 240U) gain = 240U; }
+        /* OV13B10: exp 8..1580 lines (VTS=0x063E=1598), gain 16..248 (1x..15.5x via <<3 to reg 0x3508) */
+        if (eff_luma >= 60U && eff_luma <= 84U && p90_eff <= 200U) return;
+        if (eff_luma < 60U && p90_eff < 180U) {
+            if (eff_luma < 32U) {
+                if (exp < 1580U) { exp = (exp * 3U) / 2U + 32U; if (exp > 1580U) exp = 1580U; }
+                else if (gain < 248U) { gain = (gain * 3U) / 2U + 8U; if (gain > 248U) gain = 248U; }
+            } else {
+                if (exp < 1580U) { exp = (exp * 5U) / 4U + 16U; if (exp > 1580U) exp = 1580U; }
+                else if (gain < 248U) { gain = (gain * 5U) / 4U + 4U; if (gain > 248U) gain = 248U; }
+            }
+            if (exp >= 1580U && gain >= 248U && eff_luma < 54U && p90_eff < 165U && dg < 512U) {
+                dg += 24U;
+                if (dg > 512U) dg = 512U;
+            }
+        } else if (eff_luma > 125U || p90_eff > 230U) {
+            /* Fast bright-transition clamp so screen/window highlights never stay blown out */
+            dg = 256U;
+            if (gain > 24U) {
+                gain = gain >> 1; if (gain < 16U) gain = 16U;
+            } else if (exp > 8U) {
+                exp = exp >> 1; if (exp < 8U) exp = 8U;
+            }
         } else {
-            if (gain > 24U) { gain = (gain * 4U) / 5U; if (gain < 16U) gain = 16U; }
-            else if (exp > 8U) { exp = (exp * 4U) / 5U; if (exp < 8U) exp = 8U; }
+            if (dg > 256U) {
+                dg = (dg > 288U) ? (dg - 32U) : 256U;
+            } else if (gain > 24U) {
+                gain = (gain * 3U) / 4U; if (gain < 16U) gain = 16U;
+            } else if (exp > 8U) {
+                exp = (exp * 3U) / 4U; if (exp < 8U) exp = 8U;
+            }
         }
-        if (exp != hw->ae_exp || gain != hw->ae_gain) {
+        hw->isp.dig_gain = dg;
+        if (exp != old_exp || gain != old_gain) {
             hw->ae_exp  = exp;
             hw->ae_gain = gain;
             cam_cci_lock();
-            (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3500U, (uint16_t)((exp >> 16) & 0xFFU), 1U);
-            (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3501U, (uint16_t)((exp >> 8) & 0xFFU), 1U);
-            (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3502U, (uint16_t)(exp & 0xFFU), 1U);
-            (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3508U, (uint16_t)((gain << 1) & 0xFFFFU), 2U);
+            if (exp != old_exp) {
+                (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3500U, (uint16_t)((exp >> 16) & 0xFFU), 1U);
+                (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3501U, (uint16_t)((exp >> 8) & 0xFFU), 1U);
+                (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3502U, (uint16_t)(exp & 0xFFU), 1U);
+            }
+            if (gain != old_gain) {
+                (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3508U, (uint16_t)((gain << 3) & 0xFFFFU), 2U);
+            }
             cam_cci_unlock();
         }
     } else if (hw->cam_idx == 1U) {
-        /* GC13A2: exp 4..3200 lines (VTS=3240), gain 1024..16384 (1x..16x) */
-        if (luma < 38U) {
-            if (exp < 3000U) { exp = (exp * 5U) / 4U + 24U; if (exp > 3000U) exp = 3000U; }
-            else if (gain < 16384U) { gain = (gain * 5U) / 4U + 128U; if (gain > 16384U) gain = 16384U; }
+        /* GC13A2: exp 8..3000 lines (VTS=3240), gain 1024..16384 (1x..16x)
+         * Closed-loop on post-dig_gain eff_luma + p90 highlight guard so faces never blow out. */
+        if (eff_luma >= 50U && eff_luma <= 70U && p90_eff <= 175U) return;
+        if (eff_luma < 50U && p90_eff < 148U) {
+            if (eff_luma < 26U) {
+                if (exp < 3000U) { exp = (exp * 5U) / 4U + 24U; if (exp > 3000U) exp = 3000U; }
+                else if (gain < 16384U) { gain = (gain * 5U) / 4U + 192U; if (gain > 16384U) gain = 16384U; }
+            } else {
+                if (exp < 3000U) { exp = (exp * 9U) / 8U + 16U; if (exp > 3000U) exp = 3000U; }
+                else if (gain < 16384U) { gain = (gain * 9U) / 8U + 96U; if (gain > 16384U) gain = 16384U; }
+            }
+            if (exp >= 3000U && gain >= 16384U && eff_luma < 44U && p90_eff < 135U && dg < 416U) {
+                dg += 16U;
+                if (dg > 416U) dg = 416U;
+            }
+        } else if (eff_luma > 115U || p90_eff > 205U) {
+            dg = 256U;
+            if (gain > 1280U) {
+                gain = gain >> 1; if (gain < 1024U) gain = 1024U;
+            } else if (exp > 8U) {
+                exp = exp >> 1; if (exp < 8U) exp = 8U;
+            }
         } else {
-            if (gain > 1280U) { gain = (gain * 4U) / 5U; if (gain < 1024U) gain = 1024U; }
-            else if (exp > 8U) { exp = (exp * 4U) / 5U; if (exp < 8U) exp = 8U; }
+            if (dg > 256U) {
+                dg = (dg > 280U) ? (dg - 24U) : 256U;
+            } else if (gain > 1280U) {
+                gain = (gain * 7U) / 8U; if (gain < 1024U) gain = 1024U;
+            } else if (exp > 8U) {
+                exp = (exp * 7U) / 8U; if (exp < 8U) exp = 8U;
+            }
         }
-        if (exp != hw->ae_exp || gain != hw->ae_gain) {
+        hw->isp.dig_gain = dg;
+        if (exp != old_exp || gain != old_gain) {
             hw->ae_exp  = exp;
             hw->ae_gain = gain;
             uint32_t g3 = gain << 3;
             cam_cci_lock();
-            (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0202U, (uint16_t)(exp & 0xFFFFU), 2U);
-            (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0204U, (uint16_t)((g3 >> 16) & 0xFFU), 1U);
-            (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0205U, (uint16_t)((g3 >> 8) & 0xFFU), 1U);
-            (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0206U, (uint16_t)(g3 & 0xFFU), 1U);
+            if (exp != old_exp) {
+                (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0202U, (uint16_t)(exp & 0xFFFFU), 2U);
+            }
+            if (gain != old_gain) {
+                (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0204U, (uint16_t)((g3 >> 16) & 0xFFU), 1U);
+                (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0205U, (uint16_t)((g3 >> 8) & 0xFFU), 1U);
+                (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0206U, (uint16_t)(g3 & 0xFFU), 1U);
+            }
             cam_cci_unlock();
         }
     } else {
-        /* GC02M1 Macro: exp 4..1250 lines (VTS=1268), gain 1024..12288 (1x..12x) */
-        if (luma < 38U) {
+        /* GC02M1 fallback: exp 4..1250 lines */
+        if (eff_luma >= 64U && eff_luma <= 86U) return;
+        if (eff_luma < 64U) {
             if (exp < 1240U) { exp = (exp * 5U) / 4U + 16U; if (exp > 1240U) exp = 1240U; }
             else if (gain < 12288U) { gain = (gain * 5U) / 4U + 128U; if (gain > 12288U) gain = 12288U; }
         } else {
@@ -554,16 +818,27 @@ static BOOLEAN cam_csid_service_irqs(CAM_STREAM_HW *hw) {
     }
 
     if ((bd & CSID8650_LITE_BUF_DONE_RDI0) && hw->streaming && hw->vfe_va) {
-        uint32_t done_idx = hw->active_buf & 1U;
-        uint32_t next_idx = done_idx ^ 1U;
-        hw->ready_buf  = done_idx;
+        uint32_t cnt = (hw->buf_cnt >= 2U && hw->buf_cnt <= 4U) ? hw->buf_cnt : 2U;
+        uint32_t seq = hw->buf_seq + 1U;
+        uint32_t next_idx = seq % cnt;
+        if (cnt >= 3U) {
+            /* buf[seq % cnt] is queued for next SOF; buf[(seq-1)%cnt] may be in-flight right now;
+               buf[(seq-2)%cnt] is guaranteed finished and quiescent for >= 33-66ms */
+            hw->ready_buf = (seq >= 2U) ? ((seq - 2U) % cnt) : 0U;
+        } else {
+            hw->ready_buf = hw->active_buf % cnt;
+        }
+        hw->buf_seq    = seq;
         hw->active_buf = next_idx;
         if (hw->dma_pa[next_idx]) {
             cam_wr32(hw->vfe_va, VFE8650_BUS_WM0_IMAGE_ADDR, (uint32_t)(hw->dma_pa[next_idx] >> 8));
             cam_wr32(csid, CSID8650_RUP_AUP_CMD, CSID8650_RUP_AUP_RDI0);
         }
         hw->hw_frames++;
-        KeInsertQueueDpc(&hw->frame_dpc, NULL, NULL);
+        hw->no_frame_polls = 0U;
+        if (cnt < 3U || hw->hw_frames >= 5U) {
+            KeInsertQueueDpc(&hw->frame_dpc, NULL, NULL);
+        }
     }
     return TRUE;
 }
@@ -577,19 +852,50 @@ static BOOLEAN CamCsidLiteIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
 static VOID CamPollThread(PVOID Ctx) {
     CAM_STREAM_HW *hw = (CAM_STREAM_HW *)Ctx;
     while (hw && hw->streaming) {
+        uint32_t prev_f = hw->hw_frames;
         if (!hw->irq_obj) {
             (void)cam_csid_service_irqs(hw);
         }
+        if (hw->hw_frames == prev_f) {
+            hw->no_frame_polls++;
+            if (hw->no_frame_polls >= 45U && hw->hw_frames > 0U && hw->streaming && hw->vfe_va && hw->csid_va) {
+                uint32_t cnt = (hw->buf_cnt >= 2U && hw->buf_cnt <= 4U) ? hw->buf_cnt : 2U;
+                uint32_t idx = hw->active_buf % cnt;
+                if (hw->dma_pa[idx]) {
+                    cam_wr32(hw->vfe_va, VFE8650_BUS_WM0_IMAGE_ADDR, (uint32_t)(hw->dma_pa[idx] >> 8));
+                    cam_wr32(hw->vfe_va, VFE8650_BUS_WM0_CFG, (1U << 0) | (1U << 16));
+                    cam_wr32(hw->csid_va, CSID8650_RDI0_CTRL, 1U);
+                    cam_wr32(hw->csid_va, CSID8650_RUP_AUP_CMD, CSID8650_RUP_AUP_RDI0);
+                }
+                hw->no_frame_polls = 0U;
+                hw->rekick_count++;
+            }
+        } else {
+            hw->no_frame_polls = 0U;
+        }
         uint32_t f = hw->hw_frames;
-        if (f >= hw->ae_last_frame + 6U && hw->isp.last_luma > 0U) {
+        BOOLEAN ae_settled  = (hw->isp.last_luma >= 38U && hw->isp.last_luma <= 115U);
+        BOOLEAN ae_ready    = (f >= 28U && hw->isp.last_luma <= 140U) || (f >= 12U && ae_settled);
+        BOOLEAN af_pending  = (InterlockedCompareExchange(&hw->af_event_pending, 0, 0) != 0);
+        BOOLEAN af_sweeping = (hw->cam_idx == 0U && !hw->af_manual && hw->af_state >= 1U && hw->af_state <= 3U && (ae_settled || af_pending));
+        if (!af_sweeping && f >= hw->ae_last_frame + 4U) {
             hw->ae_last_frame = f;
             cam_ae_apply(hw);
+            if (!hw->irq_obj && hw->streaming) (void)cam_csid_service_irqs(hw);
         }
-        if (hw->cam_idx == 0U && f >= 4U && f >= hw->af_step_frame + 3U && hw->isp.last_focus_score > 0U) {
+        if (hw->cam_idx == 0U && !hw->af_manual && (af_pending || (ae_ready && hw->isp.last_luma <= 135U)) && f >= hw->af_step_frame + 3U) {
             hw->af_step_frame = f;
             cam_af_step(hw);
+            if (!hw->irq_obj && hw->streaming) (void)cam_csid_service_irqs(hw);
         }
-        cam_sleep_ms(4U);
+        if (af_pending && f >= hw->af_event_start_frame + 75U) {
+            hw->af_state = 0U;
+            hw->af_ext_state = (hw->af_locked_score > 8U) ? 3U /* FOCUSED */ : 4U /* FAILED */;
+            if (InterlockedExchange(&hw->af_event_pending, 0) != 0 && hw->af_done_cb) {
+                hw->af_done_cb(hw->cam_idx, hw->af_ext_state);
+            }
+        }
+        cam_sleep_ms(2U);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -601,21 +907,63 @@ static BOOLEAN cam_stream_hw_start(CAM_STREAM_HW *hw) {
         InterlockedExchange(&hw->streaming, 0);
         return FALSE;
     }
+    hw->buf_cnt = (hw->dma_va[3] && hw->dma_pa[3]) ? 4U
+                : ((hw->dma_va[2] && hw->dma_pa[2]) ? 3U : 2U);
+    InterlockedExchange(&hw->isp_busy_buf, -1);
     cam_smmu_ensure_bypass();
     cam_isp_init(&hw->isp, hw->cam_idx);
+    if (hw->roi_custom != 0U) {
+        hw->isp.af_roi_custom = hw->roi_custom;
+        hw->isp.af_roi_x0     = hw->roi_x0;
+        hw->isp.af_roi_y0     = hw->roi_y0;
+        hw->isp.af_roi_x1     = hw->roi_x1;
+        hw->isp.af_roi_y1     = hw->roi_y1;
+    }
+    if (hw->last_good_awb_r >= 240U && hw->last_good_awb_r <= 560U) hw->isp.awb_r = hw->last_good_awb_r;
+    if (hw->last_good_awb_b >= 260U && hw->last_good_awb_b <= 660U) hw->isp.awb_b = hw->last_good_awb_b;
 
     hw->active_buf      = 0U;
     hw->ready_buf       = 0U;
+    hw->buf_seq         = 0U;
     hw->hw_frames       = 0U;
     hw->isr_count       = 0U;
+    hw->no_frame_polls  = 0U;
+    hw->rekick_count    = 0U;
     hw->ae_last_frame   = 0U;
-    hw->af_state        = (hw->cam_idx == 0U) ? 1U : 0U;
-    hw->af_dac          = 128U;
-    hw->af_best_dac     = 512U;
+    uint32_t start_dac = (hw->last_good_dac >= 64U && hw->last_good_dac <= 960U) ? hw->last_good_dac : 384U;
+    uint32_t af_lo     = (start_dac > 96U) ? (start_dac - 96U) : 64U;
+    uint32_t af_hi     = (start_dac + 96U < 960U) ? (start_dac + 96U) : 960U;
+    if (hw->cam_idx == 0U && !hw->af_manual) {
+        hw->af_state      = 2U;
+        hw->af_local_try  = 1U;
+        hw->af_dac        = af_lo;
+        hw->af_best_dac   = start_dac;
+        hw->af_fine_start = af_lo;
+        hw->af_fine_end   = af_hi;
+    } else {
+        hw->af_state      = 0U;
+        if (!hw->af_manual) {
+            hw->af_dac    = 64U;
+        }
+        hw->af_best_dac   = 256U;
+        hw->af_fine_start = 0U;
+        hw->af_fine_end   = 0U;
+        hw->af_local_try  = 0U;
+    }
     hw->af_best_score   = 0U;
-    hw->af_fine_end     = 0U;
     hw->af_step_frame   = 0U;
     hw->af_locked_score = 0U;
+    hw->af_locked_luma  = 0U;
+    hw->af_retrig_cnt   = 0U;
+    hw->af_settle_cnt   = 0U;
+    hw->af_lock_frame   = 0U;
+    hw->af_ema_score    = 0U;
+    hw->af_lock_logged  = 0U;
+    hw->af_ext_state    = (hw->cam_idx == 0U && !hw->af_manual) ? 2U /* SEARCHING */ : 3U /* FOCUSED */;
+    InterlockedExchange(&hw->af_event_pending, 0);
+    hw->af_event_start_frame = 0U;
+    hw->vcm_init_err    = 0U;
+    hw->vcm_wr_err      = 0U;
     hw->sensor_wr_ok    = 0U;
     hw->sensor_wr_err   = 0U;
     InterlockedExchange(&hw->rst_done, 0);
@@ -698,19 +1046,21 @@ static BOOLEAN cam_stream_hw_start(CAM_STREAM_HW *hw) {
             hw->cci_va, 1U, TB710_REAR_ADDR7, g_Ov13b10Mode2104x1560Regs,
             (uint32_t)(sizeof(g_Ov13b10Mode2104x1560Regs) / sizeof(g_Ov13b10Mode2104x1560Regs[0])), &hw->sensor_wr_ok);
         if (hw->sensor_wr_err == 0U) hw->sensor_wr_err = e2;
-        /* Initial indoor exposure (1200 lines) & 4x analog gain (64) */
-        hw->ae_exp  = 1200U;
-        hw->ae_gain = 64U;
+        /* Warm-start Rear exposure/gain from previous session or indoor default (1580, 96) */
+        if (hw->last_good_exp >= 8U && hw->last_good_exp <= 1580U &&
+            hw->last_good_gain >= 16U && hw->last_good_gain <= 248U) {
+            hw->ae_exp  = hw->last_good_exp;
+            hw->ae_gain = hw->last_good_gain;
+        } else {
+            hw->ae_exp  = 1580U;
+            hw->ae_gain = 96U;
+        }
         (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3500U, 0x00U, 1U);
         (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3501U, (uint16_t)((hw->ae_exp >> 8) & 0xFFU), 1U);
         (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3502U, (uint16_t)(hw->ae_exp & 0xFFU), 1U);
-        (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3508U, (uint16_t)(hw->ae_gain << 1), 2U);
-        /* GT9772B VCM on CCI0 M1 @ 0x0C: exit power-down & move to coarse-sweep start DAC 128 */
-        uint8_t vcm_on[2]  = { 0x02U, 0x00U };
-        uint8_t vcm_pos[3] = { 0x03U, 0x00U, 0x80U };
-        (void)cam_cci2_write(hw->cci_va, 1U, TB710_REAR_VCM_ADDR7, vcm_on, 2U);
-        cam_sleep_ms(2U);
-        (void)cam_cci2_write(hw->cci_va, 1U, TB710_REAR_VCM_ADDR7, vcm_pos, 3U);
+        (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x3508U, (uint16_t)(hw->ae_gain << 3), 2U);
+        /* GT9772B VCM probe & init (AAC mode + move to start DAC) */
+        cam_vcm_init_and_probe(hw);
         /* STREAM ON */
         (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x0100U, 0x01U, 1U);
     } else if (hw->cam_idx == 1U) {
@@ -722,9 +1072,15 @@ static BOOLEAN cam_stream_hw_start(CAM_STREAM_HW *hw) {
             hw->cci_va, 0U, TB710_FRONT_ADDR7, g_Gc13a2Mode2104x1560Regs,
             (uint32_t)(sizeof(g_Gc13a2Mode2104x1560Regs) / sizeof(g_Gc13a2Mode2104x1560Regs[0])), &hw->sensor_wr_ok);
         if (hw->sensor_wr_err == 0U) hw->sensor_wr_err = e2;
-        /* Initial indoor exposure (1800 lines) & 4x analog gain (4096) */
-        hw->ae_exp  = 1800U;
-        hw->ae_gain = 4096U;
+        /* Warm-start Front exposure/gain from previous session or balanced indoor default (1600, 3072) */
+        if (hw->last_good_exp >= 8U && hw->last_good_exp <= 3000U &&
+            hw->last_good_gain >= 1024U && hw->last_good_gain <= 16384U) {
+            hw->ae_exp  = hw->last_good_exp;
+            hw->ae_gain = hw->last_good_gain;
+        } else {
+            hw->ae_exp  = 1600U;
+            hw->ae_gain = 3072U;
+        }
         uint32_t g3 = hw->ae_gain << 3;
         (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0202U, (uint16_t)hw->ae_exp, 2U);
         (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0204U, (uint16_t)((g3 >> 16) & 0xFFU), 1U);
@@ -760,15 +1116,32 @@ static void cam_stream_hw_stop(CAM_STREAM_HW *hw) {
     if (!hw) return;
     if (InterlockedCompareExchange(&hw->streaming, 0, 1) == 0) return;
 
+    if (InterlockedExchange(&hw->af_event_pending, 0) != 0 && hw->af_done_cb) {
+        hw->af_ext_state = 3U; /* FOCUSED */
+        hw->af_done_cb(hw->cam_idx, hw->af_ext_state);
+    }
+
     if (hw->poll_thread) {
         PVOID thObj = NULL;
         if (NT_SUCCESS(ObReferenceObjectByHandle(hw->poll_thread, SYNCHRONIZE, *PsThreadType, KernelMode, &thObj, NULL))) {
-            LARGE_INTEGER to; to.QuadPart = -5000000LL;
+            LARGE_INTEGER to; to.QuadPart = -15000000LL;
             KeWaitForSingleObject(thObj, Executive, KernelMode, FALSE, &to);
             ObDereferenceObject(thObj);
         }
         ZwClose(hw->poll_thread);
         hw->poll_thread = NULL;
+    }
+    InterlockedExchange(&hw->isp_busy_buf, -1);
+
+    if (hw->hw_frames >= 10U) {
+        hw->last_good_exp   = hw->ae_exp;
+        hw->last_good_gain  = hw->ae_gain;
+        hw->last_good_awb_r = hw->isp.awb_r;
+        hw->last_good_awb_b = hw->isp.awb_b;
+        if (hw->cam_idx == 0U && hw->af_state == 0U && hw->af_locked_score > 15U &&
+            hw->af_dac >= 64U && hw->af_dac <= 960U) {
+            hw->last_good_dac = hw->af_dac;
+        }
     }
 
     if (hw->cci_va) {
@@ -776,7 +1149,8 @@ static void cam_stream_hw_stop(CAM_STREAM_HW *hw) {
         if (hw->cam_idx == 0U) {
             (void)cam_cci2_write_reg(hw->cci_va, 1U, TB710_REAR_ADDR7, 0x0100U, 0x00U, 1U);
             uint8_t vcm_pd[2] = { 0x02U, 0x01U };
-            (void)cam_cci2_write(hw->cci_va, 1U, TB710_REAR_VCM_ADDR7, vcm_pd, 2U);
+            uint8_t addr = hw->vcm_addr ? hw->vcm_addr : TB710_REAR_VCM_ADDR7;
+            (void)cam_cci2_write(hw->cci_va, 1U, addr, vcm_pd, 2U);
         } else if (hw->cam_idx == 1U) {
             (void)cam_cci2_write_reg(hw->cci_va, 0U, TB710_FRONT_ADDR7, 0x0100U, 0x80U, 1U);
         } else {
@@ -792,6 +1166,14 @@ static void cam_stream_hw_stop(CAM_STREAM_HW *hw) {
         cam_wr32(hw->csid_va, CSID8650_RDI0_CTRL, 0U);
         cam_wr32(hw->csid_va, CSID8650_RDI0_CFG0, 0U);
         cam_wr32(hw->csid_va, CSID8650_BUF_DONE_IRQ_MASK, 0U);
+        cam_wr32(hw->csid_va, CSID8650_TOP_IRQ_MASK, 0U);
+        cam_wr32(hw->csid_va, CSID8650_RX_IRQ_MASK, 0U);
+        cam_wr32(hw->csid_va, CSID8650_RDI0_IRQ_MASK, 0U);
+        cam_wr32(hw->csid_va, CSID8650_TOP_IRQ_CLEAR, 0xFFFFFFFFU);
+        cam_wr32(hw->csid_va, CSID8650_RX_IRQ_CLEAR, 0xFFFFFFFFU);
+        cam_wr32(hw->csid_va, CSID8650_BUF_DONE_IRQ_CLEAR, 0xFFFFFFFFU);
+        cam_wr32(hw->csid_va, CSID8650_RDI0_IRQ_CLEAR, 0xFFFFFFFFU);
+        cam_wr32(hw->csid_va, CSID8650_IRQ_CMD, 1U);
     }
     if (hw->csiphy_va) {
         cam_csiphy8650_disable(hw->csiphy_va);

@@ -161,6 +161,8 @@ static KMUTEX g_DcvsLock; /* Dedicated GMU HFI DCVS/thermal mutex (mainline msm_
 static KMUTEX g_TlbLock;
 static BOOLEAN g_HwReady = FALSE;
 static BOOLEAN g_HwWedged = FALSE;
+static BOOLEAN g_HwHibernated = FALSE;
+static BOOLEAN g_HwEverStarted = FALSE;
 static BOOLEAN g_Cb0Active = FALSE;
 static BOOLEAN g_Cb2Active = FALSE;
 static BOOLEAN g_OobHeld = FALSE;
@@ -3338,6 +3340,7 @@ static BOOLEAN HwStartLocked(VOID)
 
     KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
     g_HwReady = TRUE;
+    g_HwEverStarted = TRUE;
     g_HwWedged = FALSE;
     InterlockedExchange(&g_FenceIrqArmed, 0);
     DsbSy();
@@ -4016,6 +4019,67 @@ VOID HwStop(VOID)
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     HwStopLocked();
     KeReleaseMutex(&g_HwLock, FALSE);
+}
+
+VOID HwPrepareHibernate(VOID)
+{
+    DdiTrackPollCompletion(TRUE);
+    HwDcvsThreadStop();
+    KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    if (g_HwReady || g_Cb0Active || g_Cb2Active || g_Gmu != NULL) {
+        HwStopLockedEx(TRUE);
+    }
+    g_HwHibernated = TRUE;
+    KeReleaseMutex(&g_HwLock, FALSE);
+    LogPrint("hw: prepared for S4 hibernate (TTBR0 pagetables & g_DefaultAs preserved)\n");
+}
+
+BOOLEAN HwNeedsColdReinit(VOID)
+{
+    if (g_HwHibernated) {
+        return TRUE;
+    }
+    if (!g_HwEverStarted) {
+        return FALSE;
+    }
+    if (!g_HwReady) {
+        return TRUE;
+    }
+    if (g_Gcc == NULL || g_Gpucc == NULL || !CxAxiGateOpen()) {
+        return TRUE;
+    }
+    if (g_Gmu != NULL && R32(g_Gmu, GMU_CM3_SYSRESET) == 1u) {
+        return TRUE;
+    }
+    if (g_Smmu != NULL && (R32(g_Smmu, CB2_OFF) & 1u) == 0u) {
+        return TRUE;
+    }
+    return FALSE;
+}
+
+BOOLEAN HwResumeFromHibernate(VOID)
+{
+    BOOLEAN ok = FALSE;
+
+    DdiTrackPollCompletion(TRUE);
+    if (!g_HwHibernated) {
+        HwDcvsThreadStop();
+    }
+    KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    if (!g_HwHibernated && (g_HwReady || g_Cb0Active || g_Cb2Active || g_Gmu != NULL)) {
+        HwStopLockedEx(TRUE);
+    }
+    g_HwHibernated = FALSE;
+    ok = HwStartLocked();
+    KeReleaseMutex(&g_HwLock, FALSE);
+    if (ok) {
+        MsmRemapAllBos();
+        HwDcvsThreadStart();
+        HwWakeFenceWaiters(TRUE);
+    }
+    LogPrint("hw: resume from S4 hibernate -> ok=%u ready=%u rings=%u max=%lluMHz\n",
+             ok ? 1u : 0u, g_HwReady ? 1u : 0u, g_ActiveRings, g_Sm8650MaxFreqHz / 1000000ULL);
+    return ok;
 }
 
 BOOLEAN   HwReady(VOID)           { return g_HwReady; }

@@ -3,7 +3,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Camera
 ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider    = %ManufacturerName%
-DriverVer   = 12/10/2026,1.0.8.0
+DriverVer   = 12/16/2026,1.0.12.4
 CatalogFile = tb710cam.cat
 PnpLockdown = 1
 
@@ -37,9 +37,6 @@ AddInterface = %KSCATEGORY_CAPTURE%,      %FrontRef%, FrontCamera_Iface
 AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %RearRef%,  RearCamera_Iface
 AddInterface = %KSCATEGORY_VIDEO%,        %RearRef%,  RearCamera_Iface
 AddInterface = %KSCATEGORY_CAPTURE%,      %RearRef%,  RearCamera_Iface
-AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %MacroRef%, MacroCamera_Iface
-AddInterface = %KSCATEGORY_VIDEO%,        %MacroRef%, MacroCamera_Iface
-AddInterface = %KSCATEGORY_CAPTURE%,      %MacroRef%, MacroCamera_Iface
 
 [FrontCamera_Iface]
 AddReg = FrontCamera_AddReg
@@ -55,13 +52,6 @@ AddReg = RearCamera_AddReg
 HKR,,CLSID,,%Proxy.CLSID%
 HKR,,FriendlyName,,%RearFriendlyName%
 
-[MacroCamera_Iface]
-AddReg = MacroCamera_AddReg
-
-[MacroCamera_AddReg]
-HKR,,CLSID,,%Proxy.CLSID%
-HKR,,FriendlyName,,%MacroFriendlyName%
-
 [Tb710Cam_Inst.NT.Services]
 AddService = tb710cam, 0x00000002, Tb710Cam_Service
 
@@ -76,12 +66,10 @@ ServiceBinary = %13%\tb710cam.sys
 ManufacturerName        = "TB710FU WoA"
 DeviceDesc              = "TB710FU SM8650 CAMSS Triple Camera"
 FrontFriendlyName       = "TB710FU Front Camera (GC13A2 13MP)"
-RearFriendlyName        = "TB710FU Rear Camera (OV13B10 13MP)"
-MacroFriendlyName       = "TB710FU Macro Camera (GC02M1 2MP)"
+RearFriendlyName        = "TB710FU Rear Main Camera (OV13B10 13MP)"
 Proxy.CLSID             = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_VIDEO_CAMERA = "{E5323777-F976-4F5B-9B55-B94699C46E44}"
 KSCATEGORY_VIDEO        = "{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
 KSCATEGORY_CAPTURE      = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
 RearRef                 = "{7A4B9011-8650-4C61-8101-4F5631334231}"
-FrontRef                = "{7A4B9012-8650-4C61-8102-474331334132}"
-MacroRef                = "{7A4B9013-8650-4C61-8103-474330324D31}"
+FrontRef                = "{7A4B9010-8650-4C61-8100-474331334132}"

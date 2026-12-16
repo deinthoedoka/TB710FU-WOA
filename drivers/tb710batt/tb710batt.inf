@@ -3,7 +3,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Battery
 ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
 Provider    = %ManufacturerName%
-DriverVer   = 12/12/2026,1.0.0.15
+DriverVer   = 12/15/2026,1.0.0.17
 CatalogFile = tb710batt.cat
 PnpLockdown = 1
 

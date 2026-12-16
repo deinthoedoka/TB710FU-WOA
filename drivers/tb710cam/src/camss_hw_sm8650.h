@@ -547,7 +547,7 @@ static uint32_t cam_cci2_run_queue(volatile uint8_t *cci, uint32_t m, uint32_t q
         : (CCI2_IRQ_M1_RD_DONE | CCI2_IRQ_M1_Q0_REPORT | CCI2_IRQ_M1_Q1_REPORT);
     uint32_t err_mask = (m == 0U) ? CCI2_IRQ_M0_ERROR : CCI2_IRQ_M1_ERROR;
 
-    for (uint32_t i = 0; i < 1000U; i++) {
+    for (uint32_t i = 0; i < 300U; i++) {
         uint32_t st = cam_rd32(cci, CCI2_IRQ_STATUS_0);
         if (st & (done_mask | err_mask)) {
             cam_wr32(cci, CCI2_IRQ_CLEAR_0, st);

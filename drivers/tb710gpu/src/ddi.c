@@ -472,8 +472,29 @@ static VOID TgDpcRoutine(const PVOID Ctx)
 static NTSTATUS TgSetPowerState(const PVOID Ctx, ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action)
 {
     UNREFERENCED_PARAMETER(Ctx);
-    UNREFERENCED_PARAMETER(Action);
-    return DispSetPowerState(Uid, Ps);
+
+    LogPrint("disp: TgSetPowerState uid=0x%x ps=D%u action=%u\n", Uid, (ULONG)Ps - 1u, (ULONG)Action);
+
+    if (Ps != PowerDeviceD0) {
+        if (Uid == DISPLAY_ADAPTER_HW_ID &&
+            (Action == PowerActionHibernate ||
+             Action == PowerActionShutdown ||
+             Action == PowerActionShutdownReset ||
+             Action == PowerActionShutdownOff)) {
+            DispPrepareHibernate();
+            DdiTrackPollCompletion(TRUE);
+            HwPrepareHibernate();
+            return STATUS_SUCCESS;
+        }
+        return DispSetPowerState(Uid, Ps, Action);
+    }
+
+    /* D0 resume: if GPU hardware was cold-reset (Hibernate S4 or SoC collapse), re-init GPU/GMU/SMMU first */
+    if ((Uid == DISPLAY_ADAPTER_HW_ID || Uid == 0u) && HwNeedsColdReinit()) {
+        BOOLEAN gpuOk = HwResumeFromHibernate();
+        LogPrint("disp: D0 HwResumeFromHibernate -> ok=%u\n", gpuOk ? 1u : 0u);
+    }
+    return DispSetPowerState(Uid, Ps, Action);
 }
 
 static VOID TgResetDevice(const PVOID Ctx)

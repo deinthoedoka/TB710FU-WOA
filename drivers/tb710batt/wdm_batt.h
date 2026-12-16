@@ -119,6 +119,13 @@ typedef KSPIN_LOCK *PKSPIN_LOCK;
 #define IRP_MN_CANCEL_STOP_DEVICE      0x06
 #define IRP_MN_QUERY_CAPABILITIES      0x09
 #define IRP_MN_SURPRISE_REMOVAL        0x17
+#define IRP_MN_SET_POWER               0x02
+
+#define SystemPowerState               0u
+#define DevicePowerState               1u
+#define PowerSystemWorking             1u
+#define PowerSystemSleeping1           2u
+#define PowerSystemHibernate           5u
 
 #define SL_PENDING_RETURNED            0x01
 #define SL_INVOKE_ON_CANCEL            0x20
@@ -281,6 +288,16 @@ typedef struct _IO_STACK_LOCATION {
             PDEVICE_CAPABILITIES Capabilities;      /* +0x08 */
         } DeviceCapabilities;
         struct {
+            ULONG SystemContext;                    /* +0x08 */
+            ULONG _padP0;                           /* +0x0C */
+            ULONG Type;                             /* +0x10 (POWER_STATE_TYPE) */
+            ULONG _padP1;                           /* +0x14 */
+            ULONG State;                            /* +0x18 (POWER_STATE) */
+            ULONG _padP2;                           /* +0x1C */
+            ULONG ShutdownType;                     /* +0x20 (POWER_ACTION) */
+            ULONG _padP3;                           /* +0x24 */
+        } Power;
+        struct {
             PVOID Argument1;
             PVOID Argument2;
             PVOID Argument3;
@@ -294,6 +311,8 @@ typedef struct _IO_STACK_LOCATION {
 } IO_STACK_LOCATION, *PIO_STACK_LOCATION;
 _Static_assert(sizeof(IO_STACK_LOCATION) == 0x48, "IO_STACK_LOCATION size");
 _Static_assert(offsetof(IO_STACK_LOCATION, Parameters.DeviceIoControl.IoControlCode) == 0x18, "IoControlCode");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Power.Type) == 0x10, "Power.Type");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Power.State) == 0x18, "Power.State");
 
 typedef struct _IRP {
     UCHAR              _pad0[0x18];                 /* +0x00..+0x17 */

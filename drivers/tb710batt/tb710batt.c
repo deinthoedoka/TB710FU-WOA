@@ -306,6 +306,13 @@ typedef struct _TB_BATT_EXT {
     ULONG          IclSetFailStreak;
     ULONG          PrevUsbOnline;
 
+    /* S4 Hibernate suspend/resume GLINK re-sync state */
+    volatile LONG  Suspended;
+    volatile LONG  WasSleeping;
+    volatile LONG  NeedReinit;
+    volatile LONG  ForceNotify;
+    ULONG          ReinitCount;
+
     ULONG          PollCount;
     ULONG          OkSamples;
     ULONG          FailSamples;
@@ -769,7 +776,7 @@ static VOID GlinkSendOpen(PTB_BATT_EXT Ext, ULONG chIdx) {
 }
 
 static VOID GlinkEnsureRxFifo(PTB_BATT_EXT Ext) {
-    if (Ext->GlinkRx) return;
+    if (!Ext->GlinkDesc || Ext->GlinkRx) return;
     ULONG rxOff = 0, rxLen = 0;
     if (SmemFindItem(Ext->SmemPart, Ext->SmemPartSize, SMEM_ITEM_GLINK_RX, &rxOff, &rxLen) &&
         rxLen >= 1024u && (rxLen & (rxLen - 1u)) == 0u) {
@@ -924,8 +931,9 @@ static VOID GlinkDispatchMsg(PTB_BATT_EXT Ext, ULONG chIdx, const UCHAR *msg, UL
 
 /* Caller holds Ext->Lock. */
 static VOID GlinkPollRxLocked(PTB_BATT_EXT Ext) {
+    if (!Ext->GlinkDesc) return;
     GlinkEnsureRxFifo(Ext);
-    if (!Ext->GlinkDesc || !Ext->GlinkRx) return;
+    if (!Ext->GlinkRx) return;
 
     KeMemoryBarrier();
     ULONG head = Ext->GlinkDesc[3] & Ext->RxMask;
@@ -1094,6 +1102,12 @@ static VOID GlinkPollRxLocked(PTB_BATT_EXT Ext) {
             /* 8-byte control commands */
             switch (cmd) {
             case GLINK_CMD_VERSION:
+                if (p1 == 0u) {
+                    /* After S4 Hibernate resume, UEFI/ADSP cold-boots and zeroes SMEM RX ring;
+                     * stop reading stale/zeroed frames and re-sync GLINK descriptors + handshake. */
+                    __atomic_store_n(&Ext->NeedReinit, 1, __ATOMIC_SEQ_CST);
+                    return;
+                }
                 LogAppendStr(Ext, "GLINK: rx VERSION v="); LogAppendU32(Ext, p1);
                 LogAppendStr(Ext, " feat="); LogAppendHex(Ext, p2);
                 LogAppendStr(Ext, "\r\n");
@@ -2110,8 +2124,9 @@ static VOID PollBatteryOnce(PTB_BATT_EXT Ext) {
     Ext->UsbVoltMv              = usbMv;
     Ext->CurrentMa              = currMa;
 
+    BOOLEAN forceNtf = (__atomic_exchange_n(&Ext->ForceNotify, 0, __ATOMIC_SEQ_CST) != 0);
     BOOLEAN notify = FALSE;
-    if (first || ps != prevPs || socPct != prevSoc) {
+    if (first || forceNtf || ps != prevPs || socPct != prevSoc) {
         notify = TRUE;
     } else if (Ext->NotifyEnabled) {
         if (ps != Ext->Notify.PowerState ||
@@ -2127,7 +2142,7 @@ static VOID PollBatteryOnce(PTB_BATT_EXT Ext) {
         BatteryClassStatusNotify(Ext->ClassHandle);
     }
 
-    if (Ext->OkSamples <= 3u || ps != prevPs || socPct != prevSoc) {
+    if (Ext->OkSamples <= 3u || forceNtf || ps != prevPs || socPct != prevSoc) {
         if (Ext->LogLen > LOG_BUF_CAP - 512u) Ext->LogLen = 0u;
         LogAppendStr(Ext, "SAMPLE #"); LogAppendU32(Ext, Ext->OkSamples);
         LogAppendStr(Ext, ": soc="); LogAppendU32(Ext, socPct);
@@ -2163,10 +2178,107 @@ static NTSTATUS TbBattDisplayStateCb(LPCGUID SettingGuid, PVOID Value, ULONG Val
     return STATUS_SUCCESS;
 }
 
+static VOID SmemReinitGlink(PTB_BATT_EXT Ext) {
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&Ext->Lock);
+    memset(Ext->Chan, 0, sizeof(Ext->Chan));
+    Ext->Chan[GLINK_CH_PMIC].Lcid    = GLINK_LOCAL_CID;
+    Ext->Chan[GLINK_CH_ADSP].Lcid    = GLINK_LOCAL_CID + 1u;
+    Ext->Chan[GLINK_CH_IPCRTR].Lcid  = GLINK_LOCAL_CID + 2u;
+    Ext->Chan[GLINK_CH_FASTRPC].Lcid = GLINK_LOCAL_CID + 3u;
+    memset(Ext->RemoteIntents, 0, sizeof(Ext->RemoteIntents));
+    Ext->VerSent             = 0u;
+    Ext->VerAcked            = 0u;
+    Ext->NextLocalIntentId   = 1u;
+    Ext->OwnTx               = 0u;
+    Ext->OwnRx               = 0u;
+    Ext->RxAsmLen            = 0u;
+    Ext->RxAsmCid            = 0u;
+    Ext->LastMsgLen          = 0u;
+    Ext->LastMsgSeq          = 0u;
+    Ext->GprRspValid         = 0u;
+    Ext->FrpcRxHead          = 0u;
+    Ext->FrpcRxTail          = 0u;
+    Ext->FrpcIdlePolls       = 0u;
+    Ext->AdspOpenAttempts    = 0u;
+    Ext->AdspGaveUp          = 0u;
+    Ext->IpcrtrOpenAttempts  = 0u;
+    Ext->IpcrtrGaveUp        = 0u;
+    Ext->FastRpcOpenAttempts = 0u;
+    Ext->FastRpcGaveUp       = 0u;
+    Ext->HandshakeRetries    = 0u;
+    Ext->IpcMilestoneMask    = 0u;
+    Ext->RptrState           = 0u;
+    Ext->RxTraceLines        = 0u;
+    Ext->RxRejectLines       = 0u;
+    TbIpcImuInit(&Ext->IpcImu);
+    Ext->GlinkDesc = NULL;
+    Ext->GlinkTx   = NULL;
+    Ext->GlinkRx   = NULL;
+    KeReleaseSpinLock(&Ext->Lock, irql);
+
+    SleepMs(300u);
+
+    ULONG dOff = 0u, dLen = 0u, txOff = 0u, txLen = 0u, rxOff = 0u, rxLen = 0u;
+    BOOLEAN ok = FALSE;
+    for (ULONG attempt = 0u; attempt < 10u; attempt++) {
+        if (__atomic_load_n(&Ext->Stopping, __ATOMIC_SEQ_CST)) return;
+        dOff = dLen = txOff = txLen = rxOff = rxLen = 0u;
+        if (SmemAllocOrFindItem(Ext, SMEM_ITEM_GLINK_DESC, 32u, &dOff, &dLen) && dLen >= 16u &&
+            SmemAllocOrFindItem(Ext, SMEM_ITEM_GLINK_TX, GLINK_FIFO_SIZE, &txOff, &txLen) &&
+            txLen >= 1024u && (txLen & (txLen - 1u)) == 0u) {
+            (void)SmemFindItem(Ext->SmemPart, Ext->SmemPartSize, SMEM_ITEM_GLINK_RX, &rxOff, &rxLen);
+            ok = TRUE;
+            break;
+        }
+        SleepMs(200u);
+    }
+
+    Ext->ReinitCount++;
+    if (Ext->LogLen > LOG_BUF_CAP - 1024u) Ext->LogLen = 0u;
+
+    if (!ok) {
+        LogAppendStr(Ext, "TB710BATT: S4 resume reinit #");
+        LogAppendU32(Ext, Ext->ReinitCount);
+        LogAppendStr(Ext, " SMEM find/alloc failed; will retry\r\n");
+        LogFlushFile(Ext);
+        __atomic_store_n(&Ext->NeedReinit, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
+
+    irql = KeAcquireSpinLockRaiseToDpc(&Ext->Lock);
+    Ext->GlinkDesc = (volatile ULONG *)(Ext->SmemPart + dOff);
+    Ext->GlinkTx   = (volatile UCHAR *)(Ext->SmemPart + txOff);
+    Ext->TxSize    = txLen;
+    Ext->TxMask    = txLen - 1u;
+    if (rxLen >= 1024u && (rxLen & (rxLen - 1u)) == 0u) {
+        Ext->GlinkRx = (volatile UCHAR *)(Ext->SmemPart + rxOff);
+        Ext->RxSize  = rxLen;
+        Ext->RxMask  = rxLen - 1u;
+    }
+    KeMemoryBarrier();
+    ULONG d0 = Ext->GlinkDesc[0], d1 = Ext->GlinkDesc[1], d2 = Ext->GlinkDesc[2], d3 = Ext->GlinkDesc[3];
+    Ext->OwnTx = d1 & Ext->TxMask;
+    Ext->OwnRx = (Ext->GlinkRx) ? (d2 & Ext->RxMask) : 0u;
+    KeReleaseSpinLock(&Ext->Lock, irql);
+
+    LogAppendStr(Ext, "TB710BATT: S4 resume reinit #");
+    LogAppendU32(Ext, Ext->ReinitCount);
+    LogAppendStr(Ext, " D=["); LogAppendU32(Ext, d0);
+    LogAppendStr(Ext, ","); LogAppendU32(Ext, d1);
+    LogAppendStr(Ext, ","); LogAppendU32(Ext, d2);
+    LogAppendStr(Ext, ","); LogAppendU32(Ext, d3);
+    LogAppendStr(Ext, "]\r\n");
+    LogFlushFile(Ext);
+
+    __atomic_store_n(&Ext->ForceNotify, 1, __ATOMIC_SEQ_CST);
+    (void)GlinkHandshake(Ext);
+    LogFlushFile(Ext);
+}
+
 static VOID WorkerThreadProc(PVOID Ctx) {
     PTB_BATT_EXT Ext = (PTB_BATT_EXT)Ctx;
-    LogAppendStr(Ext, "TB710BATT v1.0.0.13 started\r\n");
-    LogAppendStr(Ext, "TB710BATT v1.0.0.13 cfg: EnableAdspApps=");
+    LogAppendStr(Ext, "TB710BATT v1.0.0.17 started\r\n");
+    LogAppendStr(Ext, "TB710BATT v1.0.0.17 cfg: EnableAdspApps=");
     LogAppendU32(Ext, Ext->EnableAdspApps);
     LogAppendStr(Ext, " EnableIpcrtr=");
     LogAppendU32(Ext, Ext->EnableIpcrtr);
@@ -2202,6 +2314,22 @@ static VOID WorkerThreadProc(PVOID Ctx) {
 
     LONG prevDispOff = 0;
     while (!__atomic_load_n(&Ext->Stopping, __ATOMIC_SEQ_CST)) {
+        if (__atomic_load_n(&Ext->Suspended, __ATOMIC_SEQ_CST)) {
+            KeClearEvent(&Ext->WakeEvent);
+            if (__atomic_load_n(&Ext->Stopping, __ATOMIC_SEQ_CST)) break;
+            if (__atomic_load_n(&Ext->Suspended, __ATOMIC_SEQ_CST)) {
+                LARGE_INTEGER suspTo;
+                suspTo.QuadPart = -(200LL * 10000LL);
+                PVOID waitObjs[2] = { &Ext->StopEvent, &Ext->WakeEvent };
+                NTSTATUS wt = KeWaitForMultipleObjects(2u, waitObjs, WaitAny, Executive, KernelMode, FALSE, &suspTo, NULL);
+                if (wt == STATUS_SUCCESS) break;
+            }
+            continue;
+        }
+        if (__atomic_exchange_n(&Ext->NeedReinit, 0, __ATOMIC_SEQ_CST) != 0) {
+            SmemReinitGlink(Ext);
+            if (__atomic_load_n(&Ext->Stopping, __ATOMIC_SEQ_CST)) break;
+        }
         Ext->PollCount++;
         if (!Ext->Chan[GLINK_CH_PMIC].Ready) {
             GlinkHandshake(Ext);
@@ -2889,6 +3017,26 @@ static NTSTATUS TbBattPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
 
 static NTSTATUS TbBattPower(PDEVICE_OBJECT Dev, PIRP Irp) {
     PTB_BATT_EXT Ext = (PTB_BATT_EXT)Dev->DeviceExtension;
+    if (Dev == g_AdspDevice || !Ext) {
+        PoStartNextPowerIrp(Irp);
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        IofCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    if (sp->MinorFunction == IRP_MN_SET_POWER && sp->Parameters.Power.Type == SystemPowerState) {
+        ULONG sysState = sp->Parameters.Power.State;
+        if (sysState >= PowerSystemSleeping1) {
+            __atomic_store_n(&Ext->Suspended, 1, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&Ext->WasSleeping, 1, __ATOMIC_SEQ_CST);
+        } else if (sysState == PowerSystemWorking) {
+            if (__atomic_exchange_n(&Ext->WasSleeping, 0, __ATOMIC_SEQ_CST) != 0) {
+                __atomic_store_n(&Ext->NeedReinit, 1, __ATOMIC_SEQ_CST);
+            }
+            __atomic_store_n(&Ext->Suspended, 0, __ATOMIC_SEQ_CST);
+            KeSetEvent(&Ext->WakeEvent, IO_NO_INCREMENT, FALSE);
+        }
+    }
     PoStartNextPowerIrp(Irp);
     IoSkipCurrentIrpStackLocation(Irp);
     return PoCallDriver(Ext->LowerDevice, Irp);

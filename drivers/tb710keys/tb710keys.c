@@ -73,6 +73,11 @@ typedef const uint16_t *PCWSTR;
 #define IRP_MN_QUERY_STOP_DEVICE        0x05
 #define IRP_MN_CANCEL_STOP_DEVICE       0x06
 #define IRP_MN_SURPRISE_REMOVAL         0x17
+#define IRP_MN_SET_POWER                0x02
+
+#define SystemPowerState                0u
+#define PowerSystemWorking              1u
+#define PowerSystemSleeping1            2u
 
 #define SL_PENDING_RETURNED             0x01
 #define SL_INVOKE_ON_CANCEL             0x20
@@ -212,6 +217,16 @@ typedef struct _IO_STACK_LOCATION {
             ULONG _pad3;
             PVOID Type3InputBuffer;
         } DeviceIoControl;
+        struct {
+            ULONG SystemContext;
+            ULONG _padP0;
+            ULONG Type;
+            ULONG _padP1;
+            ULONG State;
+            ULONG _padP2;
+            ULONG ShutdownType;
+            ULONG _padP3;
+        } Power;
         UCHAR RawParams[32];
     } Parameters;
     PDEVICE_OBJECT         DeviceObject;
@@ -220,6 +235,8 @@ typedef struct _IO_STACK_LOCATION {
     PVOID                  Context;
 } IO_STACK_LOCATION, *PIO_STACK_LOCATION;
 _Static_assert(sizeof(IO_STACK_LOCATION) == 0x48, "IO_STACK_LOCATION size");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Power.Type) == 0x10, "Power.Type off");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Power.State) == 0x18, "Power.State off");
 
 struct _IRP {
     UCHAR              _pad0[0x18];
@@ -529,6 +546,8 @@ typedef struct _TB710KEYS_DEV_EXT {
     ULONG             QueueCount;
 
     volatile LONG     Stopping;
+    volatile LONG     WasSleeping;
+    volatile LONG     NeedReinitIrq;
     PVOID             ThreadObj;
 
     /* ACPI wake interrupt (optional; ROOT mode runs polling-only) */
@@ -955,8 +974,8 @@ static VOID Tb710KeysWorkerThread(PVOID ctx) {
     PTB710KEYS_DEV_EXT ext = (PTB710KEYS_DEV_EXT)ctx;
     LARGE_INTEGER pa;
 
-    KeysLogStr(ext->IsAcpi ? "=== tb710keys.sys v1.0.0.7 worker ACPI (power) ==="
-                           : "=== tb710keys.sys v1.0.0.7 worker ROOT (volume) ===");
+    KeysLogStr(ext->IsAcpi ? "=== tb710keys.sys v1.0.0.8 worker ACPI (power) ==="
+                           : "=== tb710keys.sys v1.0.0.8 worker ROOT (volume) ===");
 
     pa.QuadPart = (LONGLONG)PA_SPMI_CORE;
     ext->SpmiCore = (volatile uint8_t *)MmMapIoSpace(pa, SZ_SPMI_CORE, MmNonCached);
@@ -1049,6 +1068,10 @@ static VOID Tb710KeysWorkerThread(PVOID ctx) {
     LONG lastIrq = __atomic_load_n(&ext->IrqCount, __ATOMIC_ACQUIRE);
     ULONG activeTicks = 0u;
     while (!ext->Stopping) {
+        if (__atomic_exchange_n(&ext->NeedReinitIrq, 0, __ATOMIC_SEQ_CST) != 0 && ext->IrqConnected) {
+            Tb710KeysEnablePonIrq(ext);
+            KeysLogStr("PON IRQ re-armed after S4 resume");
+        }
         LONG dispOff = __atomic_load_n(&ext->DisplayOff, __ATOMIC_ACQUIRE);
         LONG nowIrq = __atomic_load_n(&ext->IrqCount, __ATOMIC_ACQUIRE);
         if (nowIrq != lastIrq) {
@@ -1102,8 +1125,12 @@ static VOID Tb710KeysWorkerThread(PVOID ctx) {
                     Tb710KeysSubmitReport(ext, 1u, bits);
                 }
                 if (ext->IsAcpi && pwrChanged) {
-                    uint8_t bits = ext->StableState[2] ? 1u : 0u;
-                    Tb710KeysSubmitReport(ext, 1u, bits);
+                    if (ext->StableState[2]) {
+                        /* Emit complete press+release pulse on press edge so releasing
+                         * the button after display-off never wakes the screen back up. */
+                        Tb710KeysSubmitReport(ext, 1u, 1u);
+                        Tb710KeysSubmitReport(ext, 1u, 0u);
+                    }
                     activeTicks = 25u;
                 }
                 if ((volChanged || pwrChanged) && ext->LogEvents < 64u) {
@@ -1131,6 +1158,7 @@ static VOID Tb710KeysWorkerThread(PVOID ctx) {
         if (ext->Stopping) break;
         if (__atomic_load_n(&ext->IrqCount, __ATOMIC_ACQUIRE) != lastIrq) continue;
         if (__atomic_load_n(&ext->DisplayOff, __ATOMIC_ACQUIRE) != dispOff) continue;
+        if (__atomic_load_n(&ext->NeedReinitIrq, __ATOMIC_ACQUIRE) != 0) continue;
 
         if (dispOff && (!ext->IsAcpi || (__atomic_load_n(&ext->PonIrqHw, __ATOMIC_ACQUIRE) &&
             activeTicks == 0u && ext->StableState[2] == 0u && ext->CandTicks[2] == 0u))) {
@@ -1331,6 +1359,19 @@ static NTSTATUS Tb710KeysPnp(PDEVICE_OBJECT fdo, PIRP irp) {
 }
 
 static NTSTATUS Tb710KeysPower(PDEVICE_OBJECT fdo, PIRP irp) {
+    PTB710KEYS_DEV_EXT ext = GetExt(fdo);
+    PIO_STACK_LOCATION isl = IoGetCurrentIrpStackLocation(irp);
+    if (ext && isl->MinorFunction == IRP_MN_SET_POWER && isl->Parameters.Power.Type == SystemPowerState) {
+        ULONG sysState = isl->Parameters.Power.State;
+        if (sysState >= PowerSystemSleeping1) {
+            __atomic_store_n(&ext->WasSleeping, 1, __ATOMIC_SEQ_CST);
+        } else if (sysState == PowerSystemWorking) {
+            if (__atomic_exchange_n(&ext->WasSleeping, 0, __ATOMIC_SEQ_CST) != 0) {
+                __atomic_store_n(&ext->NeedReinitIrq, 1, __ATOMIC_SEQ_CST);
+                KeSetEvent(&ext->IrqEvent, IO_NO_INCREMENT, FALSE);
+            }
+        }
+    }
     PoStartNextPowerIrp(irp);
     IoSkipCurrentIrpStackLocation(irp);
     return PoCallDriver(GetNextDo(fdo), irp);
@@ -1481,7 +1522,7 @@ volatile ULONG gRelocTouch = 1u;
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     HID_MINIDRIVER_REGISTRATION reg;
     KeInitializeSpinLock(&gSpmiObsLock);
-    KeysLogStr("=== tb710keys.sys v1.0.0.7 DriverEntry ===");
+    KeysLogStr("=== tb710keys.sys v1.0.0.8 DriverEntry ===");
     KeysLogHex4("RelocCheck", (uint32_t)((uintptr_t)gRelocAnchors[0] & 0xFFFFFFFFu),
                 (uint32_t)((uintptr_t)gRelocAnchors[1] & 0xFFFFFFFFu), gRelocTouch, 0);
 
