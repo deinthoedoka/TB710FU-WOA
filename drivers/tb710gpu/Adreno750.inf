@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/16/2026,1.0.17.8
+DriverVer=12/17/2026,1.0.17.9
 CatalogFile=Adreno750.cat
 PnpLockdown=1
 

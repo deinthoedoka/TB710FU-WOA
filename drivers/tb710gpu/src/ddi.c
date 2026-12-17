@@ -19,6 +19,8 @@ static A740_ADAPTER *g_Adapter = NULL;
 /* Per-node hardware-IRQ-driven WDDM fence tracker (non-blocking, strict FIFO per node). */
 static KSPIN_LOCK       g_TrackLock;
 static BOOLEAN          g_TrackLockInit = FALSE;
+static KSPIN_LOCK       g_NotifyLock;
+static BOOLEAN          g_NotifyLockInit = FALSE;
 static A740_TRACK_QUEUE g_TrackQ[A740_NUM_NODES];
 static volatile LONG    g_TrackPending = 0;
 static volatile LONG    g_TrackSubmits = 0;
@@ -65,12 +67,21 @@ static VOID CompleteFenceEx(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG Fence, BOO
     BOOLEAN ret = FALSE;
     NTSTATUS st;
     static volatile LONG errLog = 0;
+    KIRQL oldIrql = PASSIVE_LEVEL;
+    BOOLEAN locked = FALSE;
 
     n.Adapter = A;
     n.NodeOrdinal = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
     n.Fence = Fence;
     n.IsPreempt = IsPreempt;
+    if (g_NotifyLockInit && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+        KeAcquireSpinLock(&g_NotifyLock, &oldIrql);
+        locked = TRUE;
+    }
     st = A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, NotifyRoutine, &n, 0, &ret);
+    if (locked) {
+        KeReleaseSpinLock(&g_NotifyLock, oldIrql);
+    }
     if (!NT_SUCCESS(st) && KeGetCurrentIrql() == PASSIVE_LEVEL &&
         InterlockedIncrement(&errLog) <= 10) {
         LogPrint("CompleteFence n=%u f=%u (preempt=%u): SynchronizeExecution -> %08x ret=%u\n",
@@ -368,6 +379,10 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
     if (!g_TrackLockInit) {
         KeInitializeSpinLock(&g_TrackLock);
         g_TrackLockInit = TRUE;
+    }
+    if (!g_NotifyLockInit) {
+        KeInitializeSpinLock(&g_NotifyLock);
+        g_NotifyLockInit = TRUE;
     }
     for (ULONG n = 0u; n < A740_NUM_NODES; n++) {
         A740TrackQueueInit(&g_TrackQ[n]);
@@ -2077,7 +2092,14 @@ static NTSTATUS APIENTRY TgSubmitCommandVirtual(const HANDLE hAdapter, const DXG
             if (A->SubmissionFenceId != 0u) {
                 a->LastSubmittedFence[node] = A->SubmissionFenceId;
             }
-            DdiTrackSubmit(a, node, A->SubmissionFenceId, tr->hw_fence, tr->max_span_ms, tr->flags);
+            if (EngGetQueueDepth() == 0) {
+                DdiTrackSubmit(a, node, A->SubmissionFenceId, tr->hw_fence, tr->max_span_ms, tr->flags);
+                return STATUS_SUCCESS;
+            }
+            DdiTrackFlushNode(node);
+            if (!NT_SUCCESS(EngSubmitNodePrio(node, NULL, 0u, A->SubmissionFenceId, FALSE, 2u))) {
+                CompleteFence(a, node, A->SubmissionFenceId);
+            }
             return STATUS_SUCCESS;
         }
     }
