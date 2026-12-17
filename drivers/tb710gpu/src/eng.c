@@ -34,9 +34,24 @@ static ENG_ITEM         g_RenderSlots[32];
 
 static ENG_ITEM *DequeueHighestPrioLocked(VOID)
 {
+    ENG_ITEM *best = NULL;
     for (ULONG r = 0; r < A740_NR_RINGS; r++) {
         if (!IsListEmpty(&g_PrioQueues[r])) {
-            return CONTAINING_RECORD(RemoveHeadList(&g_PrioQueues[r]), ENG_ITEM, Link);
+            best = CONTAINING_RECORD(g_PrioQueues[r].Flink, ENG_ITEM, Link);
+            if (!best->IsPreempt && best->Fence != 0u) {
+                /* Never reorder fences on the same WDDM node across priority rings. */
+                for (ULONG lr = r + 1u; lr < A740_NR_RINGS; lr++) {
+                    for (PLIST_ENTRY e = g_PrioQueues[lr].Flink; e != &g_PrioQueues[lr]; e = e->Flink) {
+                        ENG_ITEM *cand = CONTAINING_RECORD(e, ENG_ITEM, Link);
+                        if (!cand->IsPreempt && cand->NodeOrdinal == best->NodeOrdinal &&
+                            cand->Fence != 0u && (LONG)(best->Fence - cand->Fence) > 0) {
+                            best = cand;
+                        }
+                    }
+                }
+            }
+            RemoveEntryList(&best->Link);
+            return best;
         }
     }
     return NULL;
@@ -520,8 +535,28 @@ NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence)
     if (g_Thread == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
+    LIST_ENTRY purged;
+    InitializeListHead(&purged);
     InterlockedExchange(&g_AbortStall, 1);
     KeAcquireSpinLock(&g_QueueLock, &irql);
+    /* Purge all queued non-preempt items for this node before signaling DMA_PREEMPTED. */
+    for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+        PLIST_ENTRY cur = g_PrioQueues[r].Flink;
+        while (cur != &g_PrioQueues[r]) {
+            PLIST_ENTRY next = cur->Flink;
+            ENG_ITEM *qit = CONTAINING_RECORD(cur, ENG_ITEM, Link);
+            if (!qit->IsPreempt && qit->NodeOrdinal == node) {
+                RemoveEntryList(cur);
+                InterlockedDecrement(&g_QueueDepth);
+                if (qit->IsStatic) {
+                    qit->IsStatic = FALSE;
+                } else {
+                    InsertTailList(&purged, &qit->Link);
+                }
+            }
+            cur = next;
+        }
+    }
     for (ULONG i = 0; i < RTL_NUMBER_OF(g_PreemptSlots); i++) {
         if (!g_PreemptSlots[i].IsStatic) {
             it = &g_PreemptSlots[i];
@@ -539,10 +574,18 @@ NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence)
         InsertHeadList(&g_PrioQueues[0], &it->Link);
         InterlockedIncrement(&g_QueueDepth);
         KeReleaseSpinLock(&g_QueueLock, irql);
+        while (!IsListEmpty(&purged)) {
+            ENG_ITEM *pit = CONTAINING_RECORD(RemoveHeadList(&purged), ENG_ITEM, Link);
+            ExFreePoolWithTag(pit, A740_POOL_TAG);
+        }
         KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
         return STATUS_SUCCESS;
     }
     KeReleaseSpinLock(&g_QueueLock, irql);
+    while (!IsListEmpty(&purged)) {
+        ENG_ITEM *pit = CONTAINING_RECORD(RemoveHeadList(&purged), ENG_ITEM, Link);
+        ExFreePoolWithTag(pit, A740_POOL_TAG);
+    }
 
     it = (ENG_ITEM *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*it), A740_POOL_TAG);
     if (it == NULL) {
