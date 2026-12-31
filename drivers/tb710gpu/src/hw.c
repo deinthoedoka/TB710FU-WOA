@@ -3689,15 +3689,39 @@ static ULONG HwPickNextRingDirql(VOID)
 
 static VOID HwPreemptIrqDirql(VOID);
 
-/* Emergency fallback reconcile ONLY after >= 50 ms guard so an in-flight CP_SW IRQ
- * propagating through RBBM is never raced (prevents false PREEMPT_FAULTED resets). */
+/* Complete a context switch that is already latched as CP_SW in RBBM_INT_0_STATUS.
+ * The latch is the same completion evidence HwIsr acts on, so this does not race an
+ * in-flight switch (CNTL.STOP must also be clear). It keeps preemption working when
+ * GIC SPI 300 stops being delivered to the CPU (pending=1 but no ISR entry). */
+static BOOLEAN HwPreemptTryCompleteLatchedDirql(VOID)
+{
+    if ((KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL) & A7XX_CP_CTX_SW_CNTL_STOP) != 0u ||
+        (KgslR32(0x0201u) & A740_RBBM_INT_CP_SW) == 0u) {
+        return FALSE;
+    }
+    KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
+    DsbSy();
+    (void)KgslR32(0x0201u);
+    HwPreemptIrqDirql();
+    return TRUE;
+}
+
+/* Emergency fallback reconcile. The 50 ms guard is only needed when the CP_SW latch is
+ * not visible; a latched CP_SW is serviced immediately so a lost GPU IRQ does not turn
+ * every ring switch into a 50 ms fence stall. */
 static VOID HwPreemptReconcileDirql(VOID)
 {
     LONG st = InterlockedCompareExchange(&g_PreemptState, 0, 0);
     if (g_ActiveRings > 1u && st == A740_PREEMPT_TRIGGERED) {
-        ULONG cntl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
-        LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
-        LONGLONG trig = InterlockedCompareExchange64(&g_PreemptTriggerQpc, 0, 0);
+        ULONG cntl;
+        LONGLONG now;
+        LONGLONG trig;
+        if (HwPreemptTryCompleteLatchedDirql()) {
+            return;
+        }
+        cntl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
+        now = KeQueryPerformanceCounter(NULL).QuadPart;
+        trig = InterlockedCompareExchange64(&g_PreemptTriggerQpc, 0, 0);
         if (A740CanReconcilePreempt((int)st, cntl,
                                     (uint64_t)(now > 0 ? now : 0),
                                     (uint64_t)(trig > 0 ? trig : 0),
@@ -5443,6 +5467,8 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
                    curIrqs == g_LastCheckedIrqCount) {
             ULONG st0 = KgslR32(0x0201u);
             if ((st0 & A740_RBBM_INT_FENCE_BITS) != 0u) {
+                LONG preSt = InterlockedCompareExchange(&g_PreemptState, 0, 0);
+                ULONG clearBits = st0;
                 fc->UnstuckIrq = TRUE;
                 fc->StuckSt = st0;
                 fc->StuckMask = mask;
@@ -5452,9 +5478,28 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
                 fc->StuckRbbm = KgslR32(0x0210u);
                 fc->StuckCurRing = g_CurRing;
                 fc->StuckPreemptCnt = (ULONG)InterlockedCompareExchange(&g_PreemptCount, 0, 0);
+                /* SPI 300 has not been delivered (gic300=1/1/0, irqs/isr frozen).
+                 * Previously this only cleared the latch and left all work to the IRQ;
+                 * preemption then fell back to the 50 ms reconcile guard and display
+                 * flips waited ~50 ms. Service the latched bits here like HwIsr does. */
+                if ((st0 & A740_RBBM_INT_CP_SW) != 0u && preSt == A740_PREEMPT_TRIGGERED) {
+                    /* Leave CP_SW latched: HwPreemptReconcileDirql() below will complete
+                     * the switch only once CNTL.STOP is clear (and will clear the latch). */
+                    clearBits &= ~A740_RBBM_INT_CP_SW;
+                }
                 KgslW32(0x0038u, A740_RBBM_INT_BASE_MASK);
-                KgslW32(0x0037u, st0);
+                if (clearBits != 0u) {
+                    KgslW32(0x0037u, clearBits);
+                }
                 DsbSy();
+                if ((st0 & A740_RBBM_INT_ERROR_BITS) != 0u) {
+                    g_LastRbbmFault = st0;
+                    g_PendingErrStatus |= (st0 & A740_RBBM_INT_ERROR_BITS);
+                    InterlockedIncrement(&g_ErrIrqCount);
+                }
+                if ((st0 & A740_RBBM_INT_FENCE_BITS) != 0u) {
+                    InterlockedIncrement(&g_FenceIrqCount);
+                }
                 (void)KgslR32(0x0201u);
                 InterlockedExchange(&g_FenceIrqArmed, 0);
             }
@@ -5733,6 +5778,11 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     ULONGLONG logTtbr0 = targetAs ? targetAs->L1Pa : 0ULL;
     KeReleaseMutex(&g_HwLock, FALSE);
 
+    if (fc.UnstuckIrq) {
+        /* The fence IRQ could not be delivered; run the deferred completion work
+         * HwDpc would have done now that we are back at PASSIVE_LEVEL. */
+        HwDpc();
+    }
     if (fc.RestoredMask) {
         LogPrint("hw: restored RBBM_INT_0_MASK (was 0x%08x) at seq=%u\n", fc.PrevMask, seq);
     }
