@@ -1385,6 +1385,8 @@ static NTSTATUS APIENTRY TgDestroyAllocation(const HANDLE hAdapter, const DXGKAR
 static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DESCRIBEALLOCATION *A)
 {
     A740_ALLOCATION *al = (A740_ALLOCATION *)A->hAllocation;
+    static ULONG descLog = 0;
+    static D3DDDI_ROTATION lastRot = D3DDDI_ROTATION_IDENTITY;
 
     UNREFERENCED_PARAMETER(hAdapter);
     A->Width = al->Desc.width;
@@ -1402,6 +1404,13 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     }
     A->PrivateDriverFormatAttribute = 0;
     A->Rotation = D3DDDI_ROTATION_IDENTITY;
+    if ((al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u) {
+        A->Rotation = DispGetSourceRotation(al->Desc.vidpn);
+        if (++descLog <= 20u || A->Rotation != lastRot) {
+            LogPrint("DescribeAllocation rot=%u kind=%u\n", (ULONG)A->Rotation, al->Desc.kind);
+            lastRot = A->Rotation;
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2642,6 +2651,11 @@ static NTSTATUS APIENTRY TgQueryVidPnHWCapability(const HANDLE hAdapter, DXGKARG
 {
     UNREFERENCED_PARAMETER(hAdapter);
     RtlZeroMemory(&A->VidPnHWCaps, sizeof(A->VidPnHWCaps));
+    /* The DPU scanout path in this KMD does not program hardware rotation;
+     * rotation is performed by the driver/DWM software path.  Reporting
+     * DriverRotation=0 made DWM assume display-pipeline rotation and it
+     * stopped presenting after committing a rotated mode. */
+    A->VidPnHWCaps.DriverRotation = 1u;
     return STATUS_SUCCESS;
 }
 

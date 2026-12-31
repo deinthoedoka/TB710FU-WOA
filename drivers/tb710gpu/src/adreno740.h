@@ -363,6 +363,7 @@ VOID     DispScanoutLock(VOID);
 VOID     DispScanoutUnlock(VOID);
 VOID     DispVsyncEnable(BOOLEAN Enable);
 UINT     DispGetRefreshHz(VOID);
+D3DDDI_ROTATION DispGetSourceRotation(UINT SrcId);
 VOID     DispPresentRects(A740_ALLOCATION *Dst, const UCHAR *DstPixels, const RECT *Rects, ULONG Count);
 VOID     DispScanoutWork(VOID);
 VOID     DispDiagTdrState(CHAR *Buf, SIZE_T BufSize);
